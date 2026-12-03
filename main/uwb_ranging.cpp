@@ -20,14 +20,16 @@ extern "C" {
 namespace {
 
 constexpr char TAG[] = "uwb_range";
-// 新版寻址协议与旧版 0xD3 隔离，防止旧固件把基站 ID 当作序号。
-constexpr uint8_t kFrameMagic = 0xD4;
-// 帧类型用于区分发起端的 Poll 和应答端的 Response。
+// 四帧协议与旧版两帧协议隔离。
+constexpr uint8_t kFrameMagic = 0xD5;
 constexpr uint8_t kPollType = 0x01;
 constexpr uint8_t kResponseType = 0x02;
-// Poll 只含帧头；Response 另带 responder 的 Poll RX、Response TX 时间戳。
+constexpr uint8_t kFinalType = 0x03;
+constexpr uint8_t kReportType = 0x04;
 constexpr size_t kPollLength = 5;
-constexpr size_t kResponseLength = 13;
+constexpr size_t kResponseLength = 5;
+constexpr size_t kFinalLength = 17;
+constexpr size_t kReportLength = 10;
 constexpr uint8_t kResponderIds[] = UWB_RESPONDER_IDS;
 constexpr size_t kResponderCount =
     sizeof(kResponderIds) / sizeof(kResponderIds[0]);
@@ -77,6 +79,27 @@ constexpr double kDtuSeconds = 1.0 / (499.2e6 * 128.0);
 constexpr double kSpeedOfLightMps = 299702547.0;
 // Makerfabs/libdeca 的默认 64 MHz PRF 天线延迟；两端必须使用相同的校准值。
 constexpr uint16_t kAntennaDelayDtu = 16368;
+constexpr uint32_t kMaxIntervalDtu =
+    (kDtuPerUsNumerator * 40000ULL) / kDtuPerUsDenominator;
+
+double calculateTofDtu(uint32_t poll_tx, uint32_t response_rx,
+                       uint32_t final_tx, uint32_t poll_rx,
+                       uint32_t response_tx, uint32_t final_rx) {
+  const uint32_t round_a = response_rx - poll_tx;
+  const uint32_t reply_a = final_tx - response_rx;
+  const uint32_t reply_b = response_tx - poll_rx;
+  const uint32_t round_b = final_rx - response_tx;
+  if (round_a == 0 || reply_a == 0 || reply_b == 0 || round_b == 0 ||
+      round_a > kMaxIntervalDtu || reply_a > kMaxIntervalDtu ||
+      reply_b > kMaxIntervalDtu || round_b > kMaxIntervalDtu) {
+    return NAN;
+  }
+  const double numerator = static_cast<double>(round_a) * round_b -
+                           static_cast<double>(reply_a) * reply_b;
+  const double denominator =
+      static_cast<double>(round_a) + round_b + reply_a + reply_b;
+  return numerator / denominator;
+}
 
 enum class RoleState {
   // initiator 空闲待发起；responder 初始化后进入 Listening。
@@ -89,6 +112,10 @@ enum class RoleState {
   WaitingForResponseTx,
   // responder 接收器重启失败，等待任务稍后重试。
   RxRecovery,
+  WaitingForFinalTx,
+  WaitingForReport,
+  WaitingForFinal,
+  WaitingForReportTx,
 };
 
 class RangingApp {
@@ -108,6 +135,7 @@ public:
     // 任务。
     const esp_err_t err = init();
     if (err != ESP_OK) {
+      vTaskDelay(1000 / portTICK_PERIOD_MS);
       return err;
     }
 
@@ -184,6 +212,14 @@ public:
              device_id);
     ESP_LOGI(TAG, "Reply delay=%" PRIu32 " us, antenna delay=%u DTU",
              kReplyDelayUs, static_cast<unsigned>(kAntennaDelayDtu));
+    ESP_LOGI(TAG, "Antenna delay readback: tx=%u rx=%u DTU",
+             static_cast<unsigned>(dwt_gettxantennadelay()),
+             static_cast<unsigned>(dwt_getrxantennadelay()));
+    ESP_LOGI(TAG,
+             "PHY readback: chan_ctrl=0x%08" PRIx32 " tx_fctrl=0x%08" PRIx32
+             " dtune0=0x%08" PRIx32,
+             dwt_read_reg(CHAN_CTRL_ID), dwt_read_reg(TX_FCTRL_ID),
+             dwt_read_reg(DTUNE0_ID));
 #if UWB_RANGING_INITIATOR
     // initiator 由定时状态机主动发起 Poll。
     ESP_LOGI(TAG, "Role: initiator, id=%u, responders=%u", UWB_INITIATOR_ID,
@@ -215,42 +251,55 @@ public:
 #endif
     const TickType_t now = xTaskGetTickCount();
     if (static_cast<int32_t>(now - next_status_tick_) >= 0 &&
-        (state_ == RoleState::Ready || state_ == RoleState::Listening ||
-         state_ == RoleState::RxRecovery)) {
+        (state_ == RoleState::Ready || state_ == RoleState::RxRecovery)) {
       ESP_LOGI(TAG, "Polling active, state=%u", static_cast<unsigned>(state_));
+#if !UWB_RANGING_INITIATOR
+      const uint32_t receiver_status = dwt_readsysstatuslo();
+      const uint32_t receiver_state = dwt_read_reg(SYS_STATE_LO_ID);
+      const uint32_t system_config = dwt_read_reg(SYS_CFG_ID);
+      uint32_t status_after_crc_clear = receiver_status;
+      if ((receiver_status & SYS_STATUS_SPICRCE_BIT_MASK) != 0) {
+        dwt_writesysstatuslo(SYS_STATUS_SPICRCE_BIT_MASK);
+        status_after_crc_clear = dwt_readsysstatuslo();
+      }
+      ESP_LOGI(TAG,
+               "RX snapshot: status=0x%08" PRIx32 " sys_state=0x%08" PRIx32
+               " sys_cfg=0x%08" PRIx32 " spi_crc_enabled=%u"
+               " after_crc_clear=0x%08" PRIx32,
+               receiver_status, receiver_state, system_config,
+               static_cast<unsigned>(
+                   (system_config & SYS_CFG_SPI_CRC_BIT_MASK) != 0),
+               status_after_crc_clear);
+#endif
       next_status_tick_ = now + pdMS_TO_TICKS(5000);
     }
   }
 
   void onTxDone() {
-#if UWB_RANGING_INITIATOR
-    if (state_ == RoleState::WaitingForResponse) {
-      // 只在发送 Poll 后记录 initiator 的 TX 时间，供后续 RTT 计算使用。
-      // lo32 API 返回完整 40 位时间戳的 bits 31:0，可直接参与低 32
-      // 位时间差计算。
-      const uint32_t tx_timestamp_low = dwt_readtxtimestamplo32();
-      uint8_t standard_timestamp[5] = {};
-      dwt_readtxtimestamp(standard_timestamp);
-      const uint64_t standard_tx_timestamp =
-          static_cast<uint64_t>(standard_timestamp[0]) |
-          (static_cast<uint64_t>(standard_timestamp[1]) << 8) |
-          (static_cast<uint64_t>(standard_timestamp[2]) << 16) |
-          (static_cast<uint64_t>(standard_timestamp[3]) << 24) |
-          (static_cast<uint64_t>(standard_timestamp[4]) << 32);
-      poll_tx_timestamp_ = tx_timestamp_low;
-      poll_tx_timestamp_40_ = standard_tx_timestamp;
-      poll_tx_standard_timestamp_40_ = standard_tx_timestamp;
+    const RoleState completed_state = state_;
+    if (completed_state == RoleState::WaitingForFinalTx) {
+      state_ = RoleState::WaitingForReport;
+    } else if (completed_state == RoleState::WaitingForResponseTx) {
+      state_ = RoleState::WaitingForFinal;
     }
-#else
-    if (state_ == RoleState::WaitingForResponseTx) {
-      // Response 真正发出后记录实际 TX 时间，和计划时间比较以便诊断 delayed
-      // TX。
-      const uint32_t tx_timestamp_low = dwt_readtxtimestamplo32();
-      response_actual_tx_timestamp_ = (response_tx_time_ & ~0xffffffffULL) |
-                                      static_cast<uint64_t>(tx_timestamp_low);
-      response_tx_timestamp_pending_ = true;
+    const uint32_t actual_tx = dwt_readtxtimestamplo32();
+    if (completed_state == RoleState::WaitingForResponse) {
+      if (actual_tx != poll_tx_timestamp_) {
+        rx_error_status_ = dwt_readsysstatuslo();
+        rx_error_flags_ = 0;
+        rx_timeout_ = false;
+        rx_error_ = true;
+      }
+    } else if (completed_state == RoleState::WaitingForResponseTx) {
+      response_tx_timestamp_ = actual_tx;
+    } else if (completed_state == RoleState::WaitingForFinalTx &&
+               actual_tx != final_tx_timestamp_) {
+      rx_error_status_ = dwt_readsysstatuslo();
+      rx_error_flags_ = 0;
+      rx_timeout_ = false;
+      rx_error_ = true;
     }
-#endif
+    phase_started_tick_ = xTaskGetTickCount();
     tx_done_ = true;
   }
 
@@ -258,11 +307,7 @@ public:
     if ((status->rx_flags & DWT_CB_DATA_RX_FLAG_CER) != 0U ||
         (status->status & SYS_STATUS_CIAERR_BIT_MASK) != 0U) {
       rx_pending_ = false;
-      rx_error_ = true;
-      ESP_LOGW(TAG,
-               "RX timestamp rejected: CIA error, status=0x%08" PRIx32
-               " flags=0x%02x",
-               status->status, static_cast<unsigned>(status->rx_flags));
+      onRxError(status, false);
       return;
     }
     rx_timestamp_us_ = esp_timer_get_time();
@@ -277,7 +322,7 @@ public:
     dwt_readrxtimestampunadj(raw_timestamp);
     dwt_readrxtimestamp(adjusted_timestamp, DWT_COMPAT_NONE);
     // 两个 API 都返回 little-endian 的 5 字节时间戳；raw 不含接收天线延迟校正，
-    // adjusted 则包含驱动配置的 RX 天线延迟。正式 SS-TWR 流程使用 adjusted 值，
+    // adjusted 则包含驱动配置的 RX 天线延迟。正式 DS-TWR 流程使用 adjusted 值，
     // raw 值保留用于诊断时间戳基准差异。
     rx_timestamp_40_ = static_cast<uint64_t>(raw_timestamp[0]) |
                        (static_cast<uint64_t>(raw_timestamp[1]) << 8) |
@@ -290,14 +335,36 @@ public:
         (static_cast<uint64_t>(adjusted_timestamp[2]) << 16) |
         (static_cast<uint64_t>(adjusted_timestamp[3]) << 24) |
         (static_cast<uint64_t>(adjusted_timestamp[4]) << 32);
-#if UWB_RANGING_INITIATOR
-    rx_clock_offset_raw_ = dwt_readclockoffset();
-#endif
+    uint8_t ipatov_timestamp[5] = {};
+    dwt_readrxtimestamp_ipatov(ipatov_timestamp);
+    ipatov_rx_timestamp_40_ =
+        static_cast<uint64_t>(ipatov_timestamp[0]) |
+        (static_cast<uint64_t>(ipatov_timestamp[1]) << 8) |
+        (static_cast<uint64_t>(ipatov_timestamp[2]) << 16) |
+        (static_cast<uint64_t>(ipatov_timestamp[3]) << 24) |
+        (static_cast<uint64_t>(ipatov_timestamp[4]) << 32);
+    rx_timestamp_status_ = status->status;
     rx_timestamp_ = static_cast<uint32_t>(rx_timestamp_40_);
     rx_pending_ = true;
   }
 
-  void onRxError() { rx_error_ = true; }
+  void logRxTimestamp() const {
+    ESP_LOGI(TAG,
+             "RX timestamp check: status=0x%08" PRIx32
+             " cia_done=%u raw=0x%010" PRIx64 " adjusted=0x%010" PRIx64
+             " ipatov=0x%010" PRIx64,
+             rx_timestamp_status_,
+             (rx_timestamp_status_ & SYS_STATUS_CIADONE_BIT_MASK) != 0U,
+             rx_timestamp_40_, adjusted_rx_timestamp_40_,
+             ipatov_rx_timestamp_40_);
+  }
+
+  void onRxError(const dwt_cb_data_t *status, bool timeout) {
+    rx_error_status_ = status->status;
+    rx_error_flags_ = status->rx_flags;
+    rx_timeout_ = timeout;
+    rx_error_ = true;
+  }
 
 private:
   static uint32_t readU32(const uint8_t *data) {
@@ -331,6 +398,9 @@ private:
     tx_done_ = false;
     rx_pending_ = false;
     rx_error_ = false;
+    rx_timeout_ = false;
+    rx_error_status_ = 0;
+    rx_error_flags_ = 0;
     rx_length_ = 0;
     dwt_writesysstatuslo(kEventMask);
   }
@@ -339,21 +409,13 @@ private:
     // Poll 携带发起端、目标基站及序号；仅被点名的基站可以应答。
     uint8_t frame[kPollLength] = {kFrameMagic, kPollType, UWB_INITIATOR_ID,
                                   kResponderIds[responder_index_], sequence_};
-    clearEvents();
-    // 设置等待响应超时，并让芯片在 Poll 发完后自动转入接收状态。
-    dwt_setrxtimeout(kRxTimeoutUus);
-    if (dwt_writetxdata(sizeof(frame), frame, 0) != DWT_SUCCESS) {
-      return false;
-    }
-    dwt_writetxfctrl(sizeof(frame) + FCS_LEN, 0, 1);
-    last_tx_start_result_ =
-        dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED);
-    if (last_tx_start_result_ != DWT_SUCCESS) {
-      return false;
-    }
-    state_ = RoleState::WaitingForResponse;
-    response_wait_started_tick_ = xTaskGetTickCount();
-    return true;
+    uint8_t system_time_high[4] = {};
+    dwt_readsystime(system_time_high);
+    const uint64_t target =
+        delayedTxTime(static_cast<uint64_t>(readU32(system_time_high)) << 8);
+    poll_tx_timestamp_ = static_cast<uint32_t>(target + kAntennaDelayDtu);
+    return startDelayedFrame(frame, sizeof(frame), target,
+                             RoleState::WaitingForResponse);
   }
 
   void processInitiator() {
@@ -376,103 +438,54 @@ private:
       return;
     }
 
-    if (state_ != RoleState::WaitingForResponse) {
+    if (state_ != RoleState::WaitingForResponse &&
+        state_ != RoleState::WaitingForFinalTx &&
+        state_ != RoleState::WaitingForReport) {
       return;
     }
 
-    if (rx_pending_) {
-      if (isFrame(kResponseType, UWB_INITIATOR_ID,
+    if (xTaskGetTickCount() - phase_started_tick_ >= pdMS_TO_TICKS(100)) {
+      ESP_LOGW(TAG,
+               "DS-TWR #%u stage=%u watchdog: SYS_STATUS=0x%08" PRIx32
+               ", SYS_ENABLE_LO=0x%08" PRIx32 ", tx_start=%" PRId32
+               ", tx_done=%u",
+               sequence_, static_cast<unsigned>(state_),
+               dwt_read_reg(SYS_STATUS_ID), dwt_read_reg(SYS_ENABLE_LO_ID),
+               last_tx_start_result_, tx_done_ ? 1U : 0U);
+      finishInitiatorAttempt();
+      return;
+    }
+
+    if (rx_pending_ && !rx_error_) {
+      if (state_ == RoleState::WaitingForResponse && tx_done_ &&
+          isFrame(kResponseType, UWB_INITIATOR_ID,
                   kResponderIds[responder_index_], sequence_,
                   kResponseLength)) {
-        // 响应帧携带 responder 收到 Poll 的时间和计划发送 Response 的时间。
-        // 两者之差是 responder turnaround，32 位减法允许计数器回绕。
-        const uint32_t poll_rx_ts = readU32(&rx_buffer_[5]);
-        const uint32_t response_tx_ts = readU32(&rx_buffer_[9]);
-        const uint32_t response_turnaround = response_tx_ts - poll_rx_ts;
-        const int32_t clock_offset_raw = rx_clock_offset_raw_;
-        // 驱动返回的时钟偏差以 2^26 为比例因子；ratio 用于把 responder 的
-        // turnaround 换算到 initiator 的时钟尺度。
-        const double clock_offset_ratio =
-            static_cast<double>(clock_offset_raw) / (1U << 26);
-        const uint32_t raw_poll_round_trip = rx_timestamp_ - poll_tx_timestamp_;
-        // vendor 的 SS-TWR 实现使用 adjusted RX timestamp，因此正式测距采用
-        // adjusted RTT；raw 结果仅用于诊断两种 RX 时间戳之间的差异。
-        const uint32_t adjusted_poll_round_trip =
-            static_cast<uint32_t>(adjusted_rx_timestamp_40_) -
-            poll_tx_timestamp_;
-        // SS-TWR：ToF = (initiator RTT - responder turnaround 经时钟偏差校正) /
-        // 2。
-        const double raw_tof_dtu = (static_cast<double>(raw_poll_round_trip) -
-                                    static_cast<double>(response_turnaround) *
-                                        (1.0 - clock_offset_ratio)) /
-                                   2.0;
-        const double adjusted_tof_dtu =
-            (static_cast<double>(adjusted_poll_round_trip) -
-             static_cast<double>(response_turnaround) *
-                 (1.0 - clock_offset_ratio)) /
-            2.0;
-        const double distance_m =
-            adjusted_tof_dtu * kDtuSeconds * kSpeedOfLightMps;
-        const double adjusted_distance_m =
-            adjusted_tof_dtu * kDtuSeconds * kSpeedOfLightMps;
-        const double corrected_residual_dtu =
-            static_cast<double>(adjusted_poll_round_trip) -
-            static_cast<double>(response_turnaround) *
-                (1.0 - clock_offset_ratio);
-        const int64_t uncorrected_residual_dtu =
-            static_cast<int64_t>(adjusted_poll_round_trip) -
-            static_cast<int64_t>(response_turnaround);
-        {
-          ESP_LOGI(TAG,
-                   "Poll TX timestamps: lo32=0x%08" PRIx32
-                   " full=0x%010" PRIx64,
-                   poll_tx_timestamp_, poll_tx_timestamp_40_);
-          ESP_LOGI(
-              TAG,
-              "SS-TWR id=%u responder=%u #%u: %.2f m, tof=%.2f dtu, "
-              "poll_rtt=%" PRIu32 " response_turn=%" PRIu32
-              " poll_tx=0x%08" PRIx32 " poll_rx=0x%08" PRIx32
-              " resp_tx=0x%08" PRIx32 " resp_rx=0x%08" PRIx32 " clkoff=%.9f",
-              UWB_INITIATOR_ID, kResponderIds[responder_index_], sequence_,
-              distance_m, adjusted_tof_dtu, adjusted_poll_round_trip,
-              response_turnaround, poll_tx_timestamp_, poll_rx_ts,
-              response_tx_ts, static_cast<uint32_t>(adjusted_rx_timestamp_40_),
-              clock_offset_ratio);
-          ESP_LOGI(TAG,
-                   "SS-TWR diagnostic: clock_offset_raw=%" PRId32
-                   " corrected_residual=%.2f dtu"
-                   " uncorrected_residual=%" PRId64 " dtu",
-                   clock_offset_raw, corrected_residual_dtu,
-                   uncorrected_residual_dtu);
-          ESP_LOGI(TAG,
-                   "SS-TWR RX basis: raw_rtt=%" PRIu32 " raw=%.2f m, "
-                   "adjusted_rtt=%" PRIu32 " adjusted=%.2f m",
-                   raw_poll_round_trip,
-                   raw_tof_dtu * kDtuSeconds * kSpeedOfLightMps,
-                   adjusted_poll_round_trip, adjusted_distance_m);
-          ESP_LOGI(TAG,
-                   "SS-TWR timestamps: rx_raw=0x%010" PRIx64
-                   " rx_adjusted=0x%010" PRIx64,
-                   rx_timestamp_40_, adjusted_rx_timestamp_40_);
+        response_rx_timestamp_ =
+            static_cast<uint32_t>(adjusted_rx_timestamp_40_);
+        response_raw_timestamp_ = rx_timestamp_40_;
+        if (!startFinal()) {
+          ESP_LOGW(TAG, "Final TX start failed, responder=%u #%u",
+                   kResponderIds[responder_index_], sequence_);
+          finishInitiatorAttempt();
         }
-        if (!(distance_m >= 0.0 && distance_m < 1000.0)) {
-          ESP_LOGW(TAG, "SS-TWR id=%u #%u rejected (%.2f m)", UWB_INITIATOR_ID,
-                   sequence_, distance_m);
-        } else {
-          round_results_[responder_index_].distance_m = distance_m;
+      } else if (state_ == RoleState::WaitingForReport && tx_done_ &&
+                 !rx_error_ &&
+                 isFrame(kReportType, UWB_INITIATOR_ID,
+                         kResponderIds[responder_index_], sequence_,
+                         kReportLength)) {
+        const uint32_t distance_mm = readU32(&rx_buffer_[6]);
+        if (rx_buffer_[5] == 1 && distance_mm < 1000000) {
+          round_results_[responder_index_].distance_m = distance_mm / 1000.0;
           round_results_[responder_index_].timestamp_us = rx_timestamp_us_;
           round_results_[responder_index_].valid = true;
+        } else {
+          ESP_LOGW(TAG, "DS-TWR report invalid, responder=%u #%u status=%u",
+                   kResponderIds[responder_index_], sequence_, rx_buffer_[5]);
         }
         finishInitiatorAttempt();
       } else {
-        // 收到的可能是其他设备或旧事务的帧；丢弃后重新打开接收继续等本次
-        // Response。
-        ESP_LOGD(TAG, "Ignoring unrelated frame while waiting for id=%u #%u",
-                 UWB_INITIATOR_ID, sequence_);
-        clearEvents();
-        dwt_setrxtimeout(kRxTimeoutUus);
-        if (dwt_rxenable(DWT_START_RX_IMMEDIATE) != DWT_SUCCESS) {
-          ESP_LOGW(TAG, "RX restart failed while waiting for response");
+        if (rx_error_ || !restartTransactionRx()) {
           finishInitiatorAttempt();
         }
       }
@@ -480,27 +493,34 @@ private:
     }
 
     if (rx_error_) {
-      // 硬件报告接收错误或超时，本轮无法形成完整时间戳对，结束事务后再按周期重试。
-      ESP_LOGW(TAG, "SS-TWR responder=%u #%u RX error/timeout",
-               kResponderIds[responder_index_], sequence_);
-      finishInitiatorAttempt();
-      return;
-    }
-
-    if (xTaskGetTickCount() - response_wait_started_tick_ >=
-        pdMS_TO_TICKS(100)) {
-      // 软件 watchdog 覆盖硬件 RX timeout；打印寄存器快照便于区分 TX 未完成、
-      // RX 未开启或响应丢失等情况。
       ESP_LOGW(TAG,
-               "SS-TWR #%u response wait watchdog: SYS_STATUS=0x%08" PRIx32
-               ", SYS_ENABLE_LO=0x%08" PRIx32 ", tx_start=%" PRId32
-               ", tx_done=%u",
-               sequence_, dwt_read_reg(SYS_STATUS_ID),
-               dwt_read_reg(SYS_ENABLE_LO_ID), last_tx_start_result_,
-               tx_done_ ? 1U : 0U);
+               "DS-TWR responder=%u #%u stage=%u RX %s: status=0x%08" PRIx32
+               " flags=0x%02x",
+               kResponderIds[responder_index_], sequence_,
+               static_cast<unsigned>(state_), rx_timeout_ ? "timeout" : "error",
+               rx_error_status_, static_cast<unsigned>(rx_error_flags_));
       finishInitiatorAttempt();
       return;
     }
+  }
+
+  bool restartTransactionRx() {
+    rx_pending_ = false;
+    rx_length_ = 0;
+    dwt_setrxtimeout(kRxTimeoutUus);
+    return dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_SUCCESS;
+  }
+
+  bool startFinal() {
+    const uint64_t target = delayedTxTime(adjusted_rx_timestamp_40_);
+    final_tx_timestamp_ = static_cast<uint32_t>(target + kAntennaDelayDtu);
+    uint8_t frame[kFinalLength] = {kFrameMagic, kFinalType, UWB_INITIATOR_ID,
+                                   kResponderIds[responder_index_], sequence_};
+    writeU32(&frame[5], poll_tx_timestamp_);
+    writeU32(&frame[9], response_rx_timestamp_);
+    writeU32(&frame[13], final_tx_timestamp_);
+    return startDelayedFrame(frame, sizeof(frame), target,
+                             RoleState::WaitingForFinalTx);
   }
 
   void finishInitiatorAttempt() {
@@ -517,6 +537,17 @@ private:
              "Range round=%" PRIu32 " responder=%u valid=%u distance=%.3f m",
              round_id_, result.responder_id,
              static_cast<unsigned>(result.valid), result.distance_m);
+    if (response_raw_timestamp_ != 0) {
+      ESP_LOGI(TAG,
+               "Response timestamp #%u: poll_tx=0x%08" PRIx32
+               " raw=0x%010" PRIx64 " adjusted=0x%08" PRIx32
+               " raw_minus_adjusted=%" PRIu32,
+               sequence_, poll_tx_timestamp_, response_raw_timestamp_,
+               response_rx_timestamp_,
+               static_cast<uint32_t>(response_raw_timestamp_) -
+                   response_rx_timestamp_);
+      response_raw_timestamp_ = 0;
+    }
     ++responder_index_;
     const bool round_complete = responder_index_ == kResponderCount;
     if (round_complete) {
@@ -545,10 +576,36 @@ private:
       return;
     }
 
-    if (state_ == RoleState::Listening && rx_pending_) {
+    if ((state_ == RoleState::WaitingForResponseTx ||
+         state_ == RoleState::WaitingForFinal ||
+         state_ == RoleState::WaitingForReportTx) &&
+        (rx_error_ ||
+         xTaskGetTickCount() - phase_started_tick_ >= pdMS_TO_TICKS(100))) {
+      ESP_LOGW(TAG,
+               "DS-TWR responder abort: id=%u #%u stage=%u RX_error=%u"
+               " status=0x%08" PRIx32,
+               initiator_id_, sequence_, static_cast<unsigned>(state_),
+               static_cast<unsigned>(rx_error_), rx_error_status_);
+      if (state_ == RoleState::WaitingForFinal) {
+        const uint32_t expected_tx = static_cast<uint32_t>(
+            delayedTxTime(poll_rx_timestamp_) + kAntennaDelayDtu);
+        ESP_LOGW(TAG,
+                 "Response TX check #%u: poll_raw=0x%010" PRIx64
+                 " poll_rx=0x%08" PRIx32 " resp_tx=0x%08" PRIx32
+                 " expected_tx=0x%08" PRIx32 " clock_poll=%d",
+                 sequence_, poll_raw_timestamp_, poll_rx_timestamp_,
+                 response_tx_timestamp_, expected_tx,
+                 static_cast<int>(poll_clock_offset_));
+      }
+      recoverResponderRx();
+      return;
+    }
+
+    if (state_ == RoleState::Listening && rx_pending_ && !rx_error_) {
       // 只响应发给本基站的 Poll；其他基站的事务丢弃后继续监听。
       if (rx_length_ == kPollLength + FCS_LEN && rx_buffer_[0] == kFrameMagic &&
-          rx_buffer_[1] == kPollType && rx_buffer_[3] == UWB_RESPONDER_ID) {
+          rx_buffer_[1] == kPollType && rx_buffer_[2] != 0 &&
+          rx_buffer_[3] == UWB_RESPONDER_ID) {
         initiator_id_ = rx_buffer_[2];
         sequence_ = rx_buffer_[4];
         if (!startResponse()) {
@@ -556,109 +613,147 @@ private:
           recoverResponderRx();
         }
       } else {
-        // 非 Poll 帧与当前角色无关，清理后继续监听。
-        clearEvents();
-        if (dwt_rxenable(DWT_START_RX_IMMEDIATE) != DWT_SUCCESS) {
-          ESP_LOGW(TAG, "RX restart failed after unrelated frame");
-          recoverResponderRx();
-        }
+        recoverResponderRx();
       }
       return;
     }
 
     if (state_ == RoleState::Listening && rx_error_) {
       // 接收错误不结束服务，清除错误状态并重新使能 RX。
-      clearEvents();
-      if (dwt_rxenable(DWT_START_RX_IMMEDIATE) != DWT_SUCCESS) {
-        ESP_LOGW(TAG, "RX restart failed after receive error");
-      } else {
-        ESP_LOGI(TAG, "RX restarted after receive error");
+      ESP_LOGW(TAG, "Responder RX %s: status=0x%08" PRIx32 " flags=0x%02x",
+               rx_timeout_ ? "timeout" : "error", rx_error_status_,
+               static_cast<unsigned>(rx_error_flags_));
+      recoverResponderRx();
+      return;
+    }
+
+    if (state_ == RoleState::WaitingForFinal && rx_pending_ && !rx_error_) {
+      if (isFrame(kFinalType, initiator_id_, UWB_RESPONDER_ID, sequence_,
+                  kFinalLength)) {
+        final_rx_timestamp_ = static_cast<uint32_t>(adjusted_rx_timestamp_40_);
+        poll_tx_timestamp_ = readU32(&rx_buffer_[5]);
+        response_rx_timestamp_ = readU32(&rx_buffer_[9]);
+        final_tx_timestamp_ = readU32(&rx_buffer_[13]);
+        const double tof_dtu = calculateTofDtu(
+            poll_tx_timestamp_, response_rx_timestamp_, final_tx_timestamp_,
+            poll_rx_timestamp_, response_tx_timestamp_, final_rx_timestamp_);
+        report_distance_m_ = tof_dtu * kDtuSeconds * kSpeedOfLightMps;
+        report_valid_ =
+            report_distance_m_ >= 0.0 && report_distance_m_ < 1000.0;
+        if (!startReport()) {
+          ESP_LOGW(TAG, "Report TX start failed, id=%u #%u", initiator_id_,
+                   sequence_);
+          recoverResponderRx();
+        } else {
+          final_clock_offset_ = dwt_readclockoffset();
+        }
+      } else if (!restartTransactionRx()) {
+        recoverResponderRx();
       }
       return;
     }
 
-    if (state_ == RoleState::WaitingForResponseTx && tx_done_) {
-      ESP_LOGI(TAG, "Poll id=%u #%u received", initiator_id_, sequence_);
-      ESP_LOGI(TAG,
-               "Poll RX timestamps: raw=0x%010" PRIx64 " adjusted=0x%010" PRIx64
-               " low32=0x%08" PRIx32,
-               rx_timestamp_40_, adjusted_rx_timestamp_40_, rx_timestamp_);
-      // 应答发完后恢复持续接收，准备处理下一次 Poll。
-      ESP_LOGI(TAG, "Response #%u sent", sequence_);
-      if (response_tx_timestamp_pending_) {
-        ESP_LOGI(TAG,
-                 "Response timestamps: scheduled=0x%010" PRIx64
-                 " actual=0x%010" PRIx64 " delta=%" PRId64,
-                 response_tx_time_, response_actual_tx_timestamp_,
-                 static_cast<int64_t>(response_actual_tx_timestamp_ -
-                                      response_tx_time_));
-        response_tx_timestamp_pending_ = false;
-      }
+    if (state_ == RoleState::WaitingForReportTx && tx_done_) {
       recoverResponderRx();
+      ESP_LOGI(TAG,
+               "DS-TWR id=%u responder=%u #%u: valid=%u distance=%.3f m"
+               " poll_rx=0x%08" PRIx32 " resp_tx=0x%08" PRIx32
+               " final_rx=0x%08" PRIx32,
+               initiator_id_, UWB_RESPONDER_ID, sequence_,
+               static_cast<unsigned>(report_valid_), report_distance_m_,
+               poll_rx_timestamp_, response_tx_timestamp_, final_rx_timestamp_);
+      ESP_LOGI(TAG,
+               "DS intervals #%u: poll_tx=0x%08" PRIx32 " resp_rx=0x%08" PRIx32
+               " final_tx=0x%08" PRIx32 " Ra=%" PRIu32 " Da=%" PRIu32
+               " Db=%" PRIu32 " Rb=%" PRIu32,
+               sequence_, poll_tx_timestamp_, response_rx_timestamp_,
+               final_tx_timestamp_, response_rx_timestamp_ - poll_tx_timestamp_,
+               final_tx_timestamp_ - response_rx_timestamp_,
+               response_tx_timestamp_ - poll_rx_timestamp_,
+               final_rx_timestamp_ - response_tx_timestamp_);
+      logRxTimestamp();
+      ESP_LOGI(TAG,
+               "Poll RX check #%u: raw=0x%010" PRIx64 " adjusted=0x%08" PRIx32
+               " raw_minus_adjusted=%" PRIu32 " clock_poll=%d clock_final=%d",
+               sequence_, poll_raw_timestamp_, poll_rx_timestamp_,
+               static_cast<uint32_t>(poll_raw_timestamp_) - poll_rx_timestamp_,
+               static_cast<int>(poll_clock_offset_),
+               static_cast<int>(final_clock_offset_));
+      return;
     }
   }
 
+  static uint64_t delayedTxTime(uint64_t rx_time) {
+    return (rx_time +
+            (kDtuPerUsNumerator * kReplyDelayUs) / kDtuPerUsDenominator) &
+           kDelayedTxMask;
+  }
+
   bool startResponse() {
-    // responder 在收到 Poll 后安排延迟应答。DW3000 的延迟 TX 寄存器使用
-    // 时间戳右移 8 位的格式，目标时间还需按 512 DTU 向下对齐。
-    const uint64_t response_tx_time =
-        (adjusted_rx_timestamp_40_ +
-         (kDtuPerUsNumerator * kReplyDelayUs) / kDtuPerUsDenominator) &
-        kDelayedTxMask;
-    response_tx_time_ = response_tx_time;
+    poll_rx_timestamp_ = static_cast<uint32_t>(adjusted_rx_timestamp_40_);
+    poll_raw_timestamp_ = rx_timestamp_40_;
     uint8_t frame[kResponseLength] = {kFrameMagic, kResponseType, initiator_id_,
                                       UWB_RESPONDER_ID, sequence_};
-    // 回传 adjusted RX 时间戳和 delayed TX 时间戳，供 initiator 计算
-    // responder turnaround；这与 vendor SS-TWR 的时间戳基准一致。
-    writeU32(&frame[5], static_cast<uint32_t>(adjusted_rx_timestamp_40_));
-    // 与 Makerfabs/libdeca 一致：回传 TX 时间戳时加上 TX 天线延迟，
-    // 使该字段对应实际空中发射参考点。
-    writeU32(&frame[9],
-             static_cast<uint32_t>((response_tx_time + kAntennaDelayDtu) &
-                                   kTimestamp40Mask));
+    const bool started = startDelayedFrame(
+        frame, sizeof(frame), delayedTxTime(adjusted_rx_timestamp_40_),
+        RoleState::WaitingForResponseTx);
+    if (started) {
+      poll_clock_offset_ = dwt_readclockoffset();
+    }
+    return started;
+  }
 
+  bool startReport() {
+    uint8_t frame[kReportLength] = {kFrameMagic, kReportType, initiator_id_,
+                                    UWB_RESPONDER_ID, sequence_};
+    frame[5] = report_valid_ ? 1 : 0;
+    if (report_valid_) {
+      const uint32_t distance_mm =
+          static_cast<uint32_t>(report_distance_m_ * 1000.0 + 0.5);
+      writeU32(&frame[6], distance_mm < 1000000 ? distance_mm : 999999);
+    }
+    return startDelayedFrame(frame, sizeof(frame),
+                             delayedTxTime(adjusted_rx_timestamp_40_),
+                             RoleState::WaitingForReportTx);
+  }
+
+  bool startDelayedFrame(uint8_t *frame, size_t length, uint64_t target,
+                         RoleState waiting_state) {
     dwt_forcetrxoff();
-    // 填好应答帧后配置 delayed TX。调度失败时保留寄存器和系统时间快照，
-    // 便于判断目标时间是否已过或芯片是否处于不允许发送的状态。
     clearEvents();
-    dwt_setrxtimeout(0);
-    if (dwt_writetxdata(sizeof(frame), frame, 0) != DWT_SUCCESS) {
+    dwt_setrxaftertxdelay(0);
+    dwt_setrxtimeout(kRxTimeoutUus);
+    if (dwt_writetxdata(length, frame, 0) != DWT_SUCCESS) {
       return false;
     }
-    dwt_writetxfctrl(sizeof(frame) + FCS_LEN, 0, 1);
-    dwt_setdelayedtrxtime(static_cast<uint32_t>(response_tx_time >> 8));
-    const uint32_t status_before_start = dwt_readsysstatuslo();
-    const int32_t tx_result = dwt_starttx(DWT_START_TX_DELAYED);
-    if (tx_result != DWT_SUCCESS) {
-      // 本驱动 SYS_TIME 只提供 40 位系统时间的高 32 位；低 8 位补零。
-      // 失败后读取的时间仅用于诊断，不能当作发送命令瞬间的精确余量。
+    dwt_writetxfctrl(length + FCS_LEN, 0, 1);
+    dwt_setdelayedtrxtime(static_cast<uint32_t>(target >> 8));
+    state_ = waiting_state;
+    phase_started_tick_ = xTaskGetTickCount();
+    const uint8_t tx_mode =
+        DWT_START_TX_DELAYED | (waiting_state == RoleState::WaitingForReportTx
+                                    ? 0
+                                    : DWT_RESPONSE_EXPECTED);
+    last_tx_start_result_ = dwt_starttx(tx_mode);
+    if (last_tx_start_result_ != DWT_SUCCESS) {
       uint8_t system_time_high[4] = {};
       dwt_readsystime(system_time_high);
       const uint64_t system_time_40 =
           static_cast<uint64_t>(readU32(system_time_high)) << 8;
-      int64_t target_delta = static_cast<int64_t>(
-          (response_tx_time - system_time_40) & kTimestamp40Mask);
+      int64_t target_delta =
+          static_cast<int64_t>((target - system_time_40) & kTimestamp40Mask);
       if (target_delta >= (1LL << 39)) {
         target_delta -= (1LL << 40);
       }
-      const uint32_t status_after_start = dwt_readsysstatuslo();
-      const uint32_t status_hi_after_start = dwt_readsysstatushi();
-      const uint32_t system_state = dwt_read_reg(SYS_STATE_LO_ID);
       ESP_LOGW(TAG,
-               "Delayed response TX rejected: rc=%" PRId32
-               " status_before=0x%08" PRIx32 " status_after=0x%08" PRIx32
-               " status_hi=0x%08" PRIx32 " hpdwarn=%u"
-               " sys_state=0x%08" PRIx32 " now=0x%010" PRIx64
-               " target_delta_dtu=%" PRId64 " tx_time=0x%010" PRIx64
-               " rx_time=0x%010" PRIx64,
-               tx_result, status_before_start, status_after_start,
-               status_hi_after_start,
-               (status_after_start & SYS_STATUS_HPDWARN_BIT_MASK) != 0,
-               system_state, system_time_40, target_delta, response_tx_time,
-               rx_timestamp_40_);
+               "Delayed TX rejected: stage=%u rc=%" PRId32
+               " status=0x%08" PRIx32 " sys_state=0x%08" PRIx32
+               " target_delta_dtu=%" PRId64 " target=0x%010" PRIx64,
+               static_cast<unsigned>(waiting_state), last_tx_start_result_,
+               dwt_readsysstatuslo(), dwt_read_reg(SYS_STATE_LO_ID),
+               target_delta, target);
       return false;
     }
-    state_ = RoleState::WaitingForResponseTx;
     return true;
   }
 
@@ -667,6 +762,7 @@ private:
     // 状态重试。
     dwt_forcetrxoff();
     clearEvents();
+    dwt_setrxtimeout(0);
     if (dwt_rxenable(DWT_START_RX_IMMEDIATE) != DWT_SUCCESS) {
       ESP_LOGE(TAG, "RX re-enable failed; retrying");
       state_ = RoleState::RxRecovery;
@@ -680,6 +776,7 @@ private:
     // 执行一次接收恢复尝试，成功回到 Listening，失败则等待下一次定时重试。
     dwt_forcetrxoff();
     clearEvents();
+    dwt_setrxtimeout(0);
     if (dwt_rxenable(DWT_START_RX_IMMEDIATE) == DWT_SUCCESS) {
       ESP_LOGI(TAG, "RX recovery succeeded");
       state_ = RoleState::Listening;
@@ -701,16 +798,16 @@ private:
     }
   }
 
-  static void rxTimeoutCallback(const dwt_cb_data_t *) {
+  static void rxTimeoutCallback(const dwt_cb_data_t *status) {
     // timeout 与 RX 错误统一转成软件标志，由角色状态机决定恢复方式。
     if (instance_ != nullptr) {
-      instance_->onRxError();
+      instance_->onRxError(status, true);
     }
   }
 
-  static void rxErrorCallback(const dwt_cb_data_t *) {
+  static void rxErrorCallback(const dwt_cb_data_t *status) {
     if (instance_ != nullptr) {
-      instance_->onRxError();
+      instance_->onRxError(status, false);
     }
   }
 
@@ -736,20 +833,30 @@ private:
   uint32_t rx_timestamp_ = 0;
   uint64_t rx_timestamp_40_ = 0;
   uint64_t adjusted_rx_timestamp_40_ = 0;
+  uint64_t ipatov_rx_timestamp_40_ = 0;
+  uint32_t rx_timestamp_status_ = 0;
   int64_t rx_timestamp_us_ = 0;
-  int32_t rx_clock_offset_raw_ = 0;
-  uint64_t response_tx_time_ = 0;
-  uint64_t response_actual_tx_timestamp_ = 0;
   uint32_t poll_tx_timestamp_ = 0;
-  uint64_t poll_tx_timestamp_40_ = 0;
-  uint64_t poll_tx_standard_timestamp_40_ = 0;
+  uint32_t response_rx_timestamp_ = 0;
+  uint64_t response_raw_timestamp_ = 0;
+  uint32_t final_tx_timestamp_ = 0;
+  uint32_t poll_rx_timestamp_ = 0;
+  uint64_t poll_raw_timestamp_ = 0;
+  int16_t poll_clock_offset_ = 0;
+  int16_t final_clock_offset_ = 0;
+  uint32_t response_tx_timestamp_ = 0;
+  uint32_t final_rx_timestamp_ = 0;
+  double report_distance_m_ = NAN;
+  bool report_valid_ = false;
   TickType_t next_poll_tick_ = 0;
-  TickType_t response_wait_started_tick_ = 0;
+  TickType_t phase_started_tick_ = 0;
   bool tx_done_ = false;
-  bool response_tx_timestamp_pending_ = false;
   int32_t last_tx_start_result_ = DWT_ERROR;
   bool rx_pending_ = false;
   bool rx_error_ = false;
+  uint32_t rx_error_status_ = 0;
+  uint8_t rx_error_flags_ = 0;
+  bool rx_timeout_ = false;
   TickType_t next_status_tick_ = 0;
   TickType_t next_rx_retry_tick_ = 0;
 };

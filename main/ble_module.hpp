@@ -46,4 +46,14 @@ private:
   NimBLEService *m_pCmdService;
   NimBLEService *m_pDataService;
   NimBLEAdvertising *m_pAdvertising;
+
+  NimBLECharacteristic *m_pResponderXCmdCharacteristic;
+  NimBLECharacteristic *m_pResponderYCmdCharacteristic;
+
+  NimBLECharacteristic *m_pRangerDataCharacteristic;
+
+public:
+  // 业务用属性，暂时先这样
+  float x_axis_distance;
+  float y_axis_distance;
 };

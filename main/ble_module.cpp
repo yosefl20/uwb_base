@@ -1,6 +1,9 @@
 #include "ble_module.hpp"
 
+#include <string>
+
 #include "esp_log.h"
+#include "iodef.h"
 
 #define BLE_SERVER_NAME "EEG-DEV"
 
@@ -21,6 +24,10 @@ static const char *TAG = "ble_module";
 #define CMD_DOWNLOAD_FILE_CHAR_UUID "000C"
 #define CMD_LIST_MODES_CHAR_UUID "000D"
 #define CMD_SET_MODE_CHAR_UUID "000E"
+// UWB ranger
+#define CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID "0011"
+#define CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID "0012"
+#define CMD_SET_UWB_RANGER_ENABLE_CHAR_UUID "0013"
 
 // data service
 #define DUMMY_SERVICE_UUID "0001"
@@ -34,10 +41,14 @@ static const char *TAG = "ble_module";
 #define DATA_FILELIST_CHAR_UUID "0009"
 #define DATA_FILE_CONTENT_CHAR_UUID "000A"
 #define DATA_MODE_LIST_CHAR_UUID "000B"
+#define DATA_UWB_RANGER_POS_CHAR_UUID "0011"
 
 SoulBleService::SoulBleService()
     : m_pServer(NULL), m_pCmdService(NULL), m_pDataService(NULL),
-      m_pAdvertising(NULL) {}
+      m_pAdvertising(NULL), m_pResponderXCmdCharacteristic(NULL),
+      m_pResponderYCmdCharacteristic(NULL), m_pRangerDataCharacteristic(NULL),
+      x_axis_distance(UWB_RESPONDER_2_X_DISTANCE_M),
+      y_axis_distance(UWB_RESPONDER_3_Y_DISTANCE_M) {}
 
 SoulBleService::~SoulBleService() { Destroy(); }
 
@@ -65,6 +76,18 @@ bool SoulBleService::Create(const std::string &devName) {
   }
   ESP_LOGI(TAG, "Command service created");
 
+  m_pResponderXCmdCharacteristic = m_pCmdService->createCharacteristic(
+      CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
+          NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::WRITE_ENC);
+  m_pResponderXCmdCharacteristic->setCallbacks(this);
+
+  m_pResponderYCmdCharacteristic = m_pCmdService->createCharacteristic(
+      CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
+          NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::WRITE_ENC);
+  m_pResponderYCmdCharacteristic->setCallbacks(this);
+
   m_pDataService = m_pServer->createService(DATA_SERVICE_UUID);
   if (m_pDataService == nullptr) {
     ESP_LOGE(TAG, "Failed to create data service");
@@ -72,20 +95,17 @@ bool SoulBleService::Create(const std::string &devName) {
   }
   ESP_LOGI(TAG, "Data service created");
 
+  m_pRangerDataCharacteristic = m_pDataService->createCharacteristic(
+      DATA_UWB_RANGER_POS_CHAR_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  m_pRangerDataCharacteristic->setCallbacks(this);
+
   // Create an advertising instance and add the services to the advertised data
   m_pAdvertising = NimBLEDevice::getAdvertising();
-  if (m_pAdvertising == nullptr) {
-    ESP_LOGE(TAG, "Failed to get advertising instance");
-    return false;
-  }
   m_pAdvertising->addServiceUUID(m_pCmdService->getUUID());
   m_pAdvertising->addServiceUUID(m_pDataService->getUUID());
   m_pAdvertising->enableScanResponse(true);
-  ESP_LOGI(TAG, "Starting BLE advertising");
-  if (!m_pAdvertising->start()) {
-    ESP_LOGE(TAG, "Failed to start BLE advertising");
-    return false;
-  }
+  m_pAdvertising->start();
 
   ESP_LOGI(TAG, "BLE advertising started");
   return true;
@@ -160,6 +180,13 @@ void SoulBleService::onWrite(NimBLECharacteristic *pCharacteristic,
   printf("%s : onWrite(), value: %s\n",
          pCharacteristic->getUUID().toString().c_str(),
          pCharacteristic->getValue().c_str());
+
+  std::string uuid = pCharacteristic->getUUID().toString();
+  if (uuid == "0x" CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID) {
+    x_axis_distance = std::stof(pCharacteristic->getValue());
+  } else if (uuid == "0x" CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID) {
+    y_axis_distance = std::stof(pCharacteristic->getValue());
+  }
 }
 
 /**
@@ -207,7 +234,7 @@ bool SoulBleService::WriteData(const void *data, int len, bool notify,
 
   NimBLEService *pSvc = m_pDataService;
   if (pSvc) {
-    NimBLECharacteristic *pChr = NULL; // m_pImuDataCharacteristic;
+    NimBLECharacteristic *pChr = m_pRangerDataCharacteristic;
     if (pChr) {
       pChr->setValue((const uint8_t *)data, len);
       if (notify && m_pServer->getConnectedCount()) {
