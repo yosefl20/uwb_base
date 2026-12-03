@@ -24,6 +24,7 @@
 
 #include "battery.h"
 #include "ble_module.hpp"
+#include "uwb_ranging.hpp"
 
 using namespace std::chrono_literals;
 
@@ -76,6 +77,9 @@ extern "C" void app_main(void) {
 #if ENABLE_LED_PGM
   gpio_set_level(IO_LED_PGM, 1);
 #endif
+
+  ESP_LOGI(TAG, "Starting DW3000 SS-TWR");
+  ESP_ERROR_CHECK(uwb_ranging_start());
 
   // init ble
   ESP_LOGI(TAG, "Starting BLE");
@@ -138,10 +142,6 @@ void main_loop(SoulBleService *bleService, espp::Button &aux_button) {
       batCheck = 600;
       ESP_LOGI(TAG, "battery percentage: %d%%", batPercent);
     }
-#endif
-
-#if ENABLE_LED_PGM
-    gpio_set_level(IO_LED_PGM, (batCheck / 10) % 2);
 #endif
 
     if (--print_stastics_countdown == 0) {

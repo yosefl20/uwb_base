@@ -1,0 +1,3 @@
+[submodule "vendor_dw3000"]
+	path = vendor_dw3000
+url=git@github.com:yosefl20/DW3000_ESP32_TWR.git

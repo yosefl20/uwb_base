@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include "driver/gpio.h"
+#include "esp_log.h"
+
 #define PROD_BOARD 1
 
 #define SDCARD_MOUNT_POINT "/sdcard"
@@ -49,5 +52,25 @@
 #define I2C_IO_SCL GPIO_NUM_48
 
 #endif
+
+// UWB role: 1 = initiator, 0 = responder
+#define UWB_RANGING_INITIATOR 1
+// 移动端 ID：仅用于区分事务，多移动端的避碰调度需要另行实现。
+#define UWB_INITIATOR_ID 1
+// 每个基站分别设置为 1、2、3；同一区域的基站 ID 不得重复。
+#define UWB_RESPONDER_ID 1
+// 当前只测基站 1，先调试测距精度；启用三站时改回 {1, 2, 3}。
+#define UWB_RESPONDER_IDS {1}
+
+// DW3000 hardware configuration
+#define DW3000_GPIO_IRQ (-1)
+#define DW3000_GPIO_RESET (-1)
+#define DW3000_GPIO_WAKEUP (-1)
+#define DW3000_SPI_MOSI SPI2_MOSI
+#define DW3000_SPI_MISO SPI2_MISO
+#define DW3000_SPI_CLK SPI2_SCLK
+#define DW3000_SPI_CS SPI2_CS_1
+#define DW3000_SPI_MAX_MHZ 10
+#define DW3000_SPI_TRACE 0
 
 #endif // _IODEF_H_

@@ -285,6 +285,6 @@ direct_dependencies:
 - espp/neopixel
 - espp/task
 - idf
-manifest_hash: 8f22f48264fefddfa1086c5f7af13fe67fa17a8da8f044942dc02f71c0a2f822
+manifest_hash: 36de05390d6a6b1eb16ca4328e9a4c12197d351c7983266839ccf907105ca258
 target: esp32s3
 version: 2.0.0
