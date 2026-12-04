@@ -1,9 +1,15 @@
 #include "ble_module.hpp"
 
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "esp_log.h"
 #include "iodef.h"
+#include "uwb_ranging.hpp"
 
 #define BLE_SERVER_NAME "EEG-DEV"
 
@@ -24,10 +30,10 @@ static const char *TAG = "ble_module";
 #define CMD_DOWNLOAD_FILE_CHAR_UUID "000C"
 #define CMD_LIST_MODES_CHAR_UUID "000D"
 #define CMD_SET_MODE_CHAR_UUID "000E"
+
 // UWB ranger
-#define CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID "0011"
-#define CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID "0012"
-#define CMD_SET_UWB_RANGER_ENABLE_CHAR_UUID "0013"
+#define CMD_SET_UWB_RANGER_ENABLE_CHAR_UUID "0011"
+#define CMD_SET_UWB_ANCHOR_CONFIG_CHAR_UUID "0012"
 
 // data service
 #define DUMMY_SERVICE_UUID "0001"
@@ -42,13 +48,13 @@ static const char *TAG = "ble_module";
 #define DATA_FILE_CONTENT_CHAR_UUID "000A"
 #define DATA_MODE_LIST_CHAR_UUID "000B"
 #define DATA_UWB_RANGER_POS_CHAR_UUID "0011"
+#define DATA_UWB_ANCHORS_CHAR_UUID "0012"
 
 SoulBleService::SoulBleService()
     : m_pServer(NULL), m_pCmdService(NULL), m_pDataService(NULL),
-      m_pAdvertising(NULL), m_pResponderXCmdCharacteristic(NULL),
-      m_pResponderYCmdCharacteristic(NULL), m_pRangerDataCharacteristic(NULL),
-      x_axis_distance(UWB_RESPONDER_2_X_DISTANCE_M),
-      y_axis_distance(UWB_RESPONDER_3_Y_DISTANCE_M) {}
+      m_pAdvertising(NULL), m_pSetUwbRangerEnableCharacteristic(NULL),
+      m_pAnchorConfigCharacteristic(NULL), m_pRangerDataCharacteristic(NULL),
+      m_pAnchorDataCharacteristic(NULL) {}
 
 SoulBleService::~SoulBleService() { Destroy(); }
 
@@ -76,17 +82,17 @@ bool SoulBleService::Create(const std::string &devName) {
   }
   ESP_LOGI(TAG, "Command service created");
 
-  m_pResponderXCmdCharacteristic = m_pCmdService->createCharacteristic(
-      CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID,
+  m_pSetUwbRangerEnableCharacteristic = m_pCmdService->createCharacteristic(
+      CMD_SET_UWB_RANGER_ENABLE_CHAR_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
           NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::WRITE_ENC);
-  m_pResponderXCmdCharacteristic->setCallbacks(this);
+  m_pSetUwbRangerEnableCharacteristic->setCallbacks(this);
 
-  m_pResponderYCmdCharacteristic = m_pCmdService->createCharacteristic(
-      CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID,
+  m_pAnchorConfigCharacteristic = m_pCmdService->createCharacteristic(
+      CMD_SET_UWB_ANCHOR_CONFIG_CHAR_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
           NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::WRITE_ENC);
-  m_pResponderYCmdCharacteristic->setCallbacks(this);
+  m_pAnchorConfigCharacteristic->setCallbacks(this);
 
   m_pDataService = m_pServer->createService(DATA_SERVICE_UUID);
   if (m_pDataService == nullptr) {
@@ -99,6 +105,11 @@ bool SoulBleService::Create(const std::string &devName) {
       DATA_UWB_RANGER_POS_CHAR_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   m_pRangerDataCharacteristic->setCallbacks(this);
+
+  m_pAnchorDataCharacteristic = m_pDataService->createCharacteristic(
+      DATA_UWB_ANCHORS_CHAR_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  m_pAnchorDataCharacteristic->setCallbacks(this);
 
   // Create an advertising instance and add the services to the advertised data
   m_pAdvertising = NimBLEDevice::getAdvertising();
@@ -170,6 +181,26 @@ void SoulBleService::onAuthenticationComplete(NimBLEConnInfo &connInfo) {
 
 void SoulBleService::onRead(NimBLECharacteristic *pCharacteristic,
                             NimBLEConnInfo &connInfo) {
+  if (pCharacteristic == m_pAnchorConfigCharacteristic) {
+    char payload[96] = {};
+    size_t used = 0;
+    for (uint8_t id = 1; id <= 3; ++id) {
+      UwbAnchorConfig anchor = {};
+      if (uwb_ranging_get_anchor(id, &anchor) != ESP_OK) {
+        continue;
+      }
+      const int written = snprintf(
+          payload + used, sizeof(payload) - used, "%s%u,%.6f,%.6f,%.6f",
+          used == 0 ? "" : "\n", anchor.id, static_cast<double>(anchor.x_m),
+          static_cast<double>(anchor.y_m), static_cast<double>(anchor.z_m));
+      if (written < 0 ||
+          static_cast<size_t>(written) >= sizeof(payload) - used) {
+        break;
+      }
+      used += static_cast<size_t>(written);
+    }
+    pCharacteristic->setValue(reinterpret_cast<const uint8_t *>(payload), used);
+  }
   printf("%s : onRead(), value: %s\n",
          pCharacteristic->getUUID().toString().c_str(),
          pCharacteristic->getValue().c_str());
@@ -181,11 +212,55 @@ void SoulBleService::onWrite(NimBLECharacteristic *pCharacteristic,
          pCharacteristic->getUUID().toString().c_str(),
          pCharacteristic->getValue().c_str());
 
-  std::string uuid = pCharacteristic->getUUID().toString();
-  if (uuid == "0x" CMD_SET_RESPONDER_X_DISTANCE_CHAR_UUID) {
-    x_axis_distance = std::stof(pCharacteristic->getValue());
-  } else if (uuid == "0x" CMD_SET_RESPONDER_Y_DISTANCE_CHAR_UUID) {
-    y_axis_distance = std::stof(pCharacteristic->getValue());
+  if (pCharacteristic == m_pAnchorConfigCharacteristic) {
+    const std::string value = pCharacteristic->getValue();
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      ESP_LOGW(TAG, "Invalid anchor config text");
+      return;
+    }
+    char *cursor = nullptr;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long id = strtoul(value.c_str(), &cursor, 10);
+    if (cursor == value.c_str() || errno == ERANGE || id == 0 || id > 255 ||
+        *cursor != ',') {
+      ESP_LOGW(TAG, "Invalid anchor config; expected id,x,y,z");
+      return;
+    }
+    UwbAnchorConfig anchor = {};
+    anchor.id = static_cast<uint8_t>(id);
+    float *coordinates[] = {&anchor.x_m, &anchor.y_m, &anchor.z_m};
+    for (float *coordinate : coordinates) {
+      const char *start = cursor + 1;
+      errno = 0;
+      const float parsed = strtof(start, &end);
+      if (end == start || errno == ERANGE || !std::isfinite(parsed)) {
+        ESP_LOGW(TAG, "Invalid anchor coordinate");
+        return;
+      }
+      *coordinate = parsed;
+      cursor = end;
+      if (coordinate != coordinates[2]) {
+        if (*cursor != ',') {
+          ESP_LOGW(TAG, "Invalid anchor config; expected id,x,y,z");
+          return;
+        }
+      } else if (*cursor != '\0') {
+        ESP_LOGW(TAG, "Unexpected trailing data in anchor config");
+        return;
+      }
+    }
+    const esp_err_t err = uwb_ranging_set_anchor(&anchor);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "Anchor config rejected: id=%u err=%s", anchor.id,
+               esp_err_to_name(err));
+    } else {
+      ESP_LOGI(TAG, "Anchor configured: id=%u x=%.3f y=%.3f z=%.3f", anchor.id,
+               static_cast<double>(anchor.x_m), static_cast<double>(anchor.y_m),
+               static_cast<double>(anchor.z_m));
+    }
+  } else if (pCharacteristic == m_pSetUwbRangerEnableCharacteristic) {
+    // TODO: 设置使能
   }
 }
 
@@ -229,12 +304,39 @@ void SoulBleService::onRead(NimBLEDescriptor *pDescriptor,
   printf("%s Descriptor read\n", pDescriptor->getUUID().toString().c_str());
 }
 
-bool SoulBleService::WriteData(const void *data, int len, bool notify,
-                               bool indicate) {
+bool SoulBleService::WritePositionData(const void *data, int len, bool notify,
+                                       bool indicate) {
 
   NimBLEService *pSvc = m_pDataService;
   if (pSvc) {
     NimBLECharacteristic *pChr = m_pRangerDataCharacteristic;
+    if (pChr) {
+      pChr->setValue((const uint8_t *)data, len);
+      if (notify && m_pServer->getConnectedCount()) {
+        pChr->notify();
+      }
+      // 暂不支持indicator
+      // if (indicate && m_pServer->getConnectedCount()) {
+      //   pChr->indicate();
+      //   m_indicatingChar = pChr;
+      //   if (xSemaphoreTake(m_txSemaphore, pdMS_TO_TICKS(5000)) != pdTRUE) {
+      //     ESP_LOGE(TAG, "Indicate ACK 超时，可能连接断开");
+      //     return false;
+      //   }
+      // }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool SoulBleService::WriteAnchorsData(const void *data, int len, bool notify,
+                                      bool indicate) {
+
+  NimBLEService *pSvc = m_pDataService;
+  if (pSvc) {
+    NimBLECharacteristic *pChr = m_pAnchorDataCharacteristic;
     if (pChr) {
       pChr->setValue((const uint8_t *)data, len);
       if (notify && m_pServer->getConnectedCount()) {

@@ -58,15 +58,13 @@
 // 移动端 ID：仅用于区分事务，多移动端的避碰调度需要另行实现。
 #define UWB_INITIATOR_ID 1
 // 每个基站分别设置为 1、2、3；同一区域的基站 ID 不得重复。
-#define UWB_RESPONDER_ID 1
+#define UWB_RESPONDER_ID 3
+// 三站二维定位的默认轴向基线，BLE 可在运行时调整。
+#define UWB_RESPONDER_2_X_DISTANCE_M 0.0f
+#define UWB_RESPONDER_3_Y_DISTANCE_M 0.0f
 // 三站定位时按 ID 1、2、3 分别关联原点、X+ 轴和 Y+ 轴基站。
 // #define UWB_RESPONDER_IDS {1, 2, 3}
-#define UWB_RESPONDER_IDS {1}
-
-// 三基站坐标：基站 1 为原点，基站 2 位于 X+ 轴，基站 3 位于 Y+ 轴。
-// 请改成实际的 O-B2 和 O-B3 距离，单位为米。
-#define UWB_RESPONDER_2_X_DISTANCE_M 5.0
-#define UWB_RESPONDER_3_Y_DISTANCE_M 5.0
+#define UWB_RESPONDER_IDS {1, 2, 3}
 
 // DW3000 hardware configuration
 #define DW3000_GPIO_IRQ (-1)

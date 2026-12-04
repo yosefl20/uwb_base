@@ -1,7 +1,7 @@
 #include "uwb_ranging.hpp"
 
+#include <cmath>
 #include <inttypes.h>
-#include <math.h>
 #include <string.h>
 
 #include "deca_device_api.h"
@@ -33,6 +33,18 @@ constexpr size_t kReportLength = 10;
 constexpr uint8_t kResponderIds[] = UWB_RESPONDER_IDS;
 constexpr size_t kResponderCount =
     sizeof(kResponderIds) / sizeof(kResponderIds[0]);
+struct AnchorConfigStorage {
+  uint8_t id;
+  float x_m;
+  float y_m;
+  float z_m;
+};
+AnchorConfigStorage kAnchors[] = {
+    {1, 0.0, 0.0, 0.0},
+    {2, 1.0, 0.0, 0.0},
+    {3, 0.0, 1.0, 0.0},
+};
+portMUX_TYPE anchors_mutex = portMUX_INITIALIZER_UNLOCKED;
 constexpr bool validResponderIds() {
   if (kResponderCount == 0) {
     return false;
@@ -868,6 +880,45 @@ RangingApp ranging_app;
 
 esp_err_t uwb_ranging_start() { return ranging_app.start(); }
 
+esp_err_t uwb_ranging_set_anchor(const UwbAnchorConfig *anchor) {
+  if (anchor == nullptr || !std::isfinite(anchor->x_m) ||
+      !std::isfinite(anchor->y_m) || !std::isfinite(anchor->z_m) ||
+      anchor->x_m < -10000.0f || anchor->x_m > 10000.0f ||
+      anchor->y_m < -10000.0f || anchor->y_m > 10000.0f ||
+      anchor->z_m < -10000.0f || anchor->z_m > 10000.0f) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  for (size_t index = 0; index < kResponderCount; ++index) {
+    if (kAnchors[index].id == anchor->id) {
+      portENTER_CRITICAL(&anchors_mutex);
+      kAnchors[index].x_m = anchor->x_m;
+      kAnchors[index].y_m = anchor->y_m;
+      kAnchors[index].z_m = anchor->z_m;
+      portEXIT_CRITICAL(&anchors_mutex);
+      return ESP_OK;
+    }
+  }
+  return ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t uwb_ranging_get_anchor(uint8_t id, UwbAnchorConfig *anchor) {
+  if (anchor == nullptr) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  for (size_t index = 0; index < kResponderCount; ++index) {
+    if (kAnchors[index].id == id) {
+      portENTER_CRITICAL(&anchors_mutex);
+      anchor->id = kAnchors[index].id;
+      anchor->x_m = kAnchors[index].x_m;
+      anchor->y_m = kAnchors[index].y_m;
+      anchor->z_m = kAnchors[index].z_m;
+      portEXIT_CRITICAL(&anchors_mutex);
+      return ESP_OK;
+    }
+  }
+  return ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t uwb_ranging_get_results(UwbRangeResult *results, size_t capacity,
                                   size_t *count) {
   if (count == nullptr) {
@@ -896,4 +947,79 @@ esp_err_t uwb_ranging_get_results(UwbRangeResult *results, size_t capacity,
     }
   }
   return ready ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t uwb_ranging_get_position(UwbPosition *position) {
+  if (position == nullptr) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  *position = {};
+  position->x_m = NAN;
+  position->y_m = NAN;
+
+  UwbRangeResult results[kResponderCount] = {};
+  size_t count = 0;
+  const esp_err_t result =
+      uwb_ranging_get_results(results, kResponderCount, &count);
+  if (result != ESP_OK) {
+    return result;
+  }
+  position->round_id = results[0].round_id;
+  if (count != kResponderCount || kResponderCount != 3) {
+    return ESP_OK;
+  }
+
+  AnchorConfigStorage anchors[3] = {};
+  portENTER_CRITICAL(&anchors_mutex);
+  memcpy(anchors, kAnchors, sizeof(anchors));
+  portEXIT_CRITICAL(&anchors_mutex);
+
+  const UwbRangeResult *anchor_ranges[3] = {};
+  for (size_t index = 0; index < count; ++index) {
+    const UwbRangeResult &range = results[index];
+    if (!range.valid || !std::isfinite(range.distance_m) ||
+        range.distance_m < 0.0 ||
+        (index > 0 && range.round_id != results[0].round_id)) {
+      return ESP_OK;
+    }
+    for (size_t anchor_index = 0;
+         anchor_index < sizeof(anchors) / sizeof(anchors[0]); ++anchor_index) {
+      if (range.responder_id == anchors[anchor_index].id) {
+        anchor_ranges[anchor_index] = &range;
+        break;
+      }
+    }
+  }
+  if (anchor_ranges[0] == nullptr || anchor_ranges[1] == nullptr ||
+      anchor_ranges[2] == nullptr) {
+    return ESP_OK;
+  }
+
+  const double origin_squared =
+      anchor_ranges[0]->distance_m * anchor_ranges[0]->distance_m;
+  const double dx2 = anchors[1].x_m - anchors[0].x_m;
+  const double dy2 = anchors[1].y_m - anchors[0].y_m;
+  const double dx3 = anchors[2].x_m - anchors[0].x_m;
+  const double dy3 = anchors[2].y_m - anchors[0].y_m;
+  const double determinant = dx2 * dy3 - dy2 * dx3;
+  const double scale = hypot(dx2, dy2) * hypot(dx3, dy3);
+  if (!std::isfinite(determinant) || !std::isfinite(scale) || scale == 0.0 ||
+      fabs(determinant) <= 1e-6 * scale) {
+    return ESP_OK;
+  }
+  const double rhs2 =
+      (origin_squared -
+       anchor_ranges[1]->distance_m * anchor_ranges[1]->distance_m + dx2 * dx2 +
+       dy2 * dy2) /
+      2.0;
+  const double rhs3 =
+      (origin_squared -
+       anchor_ranges[2]->distance_m * anchor_ranges[2]->distance_m + dx3 * dx3 +
+       dy3 * dy3) /
+      2.0;
+  position->x_m = anchors[0].x_m + (rhs2 * dy3 - dy2 * rhs3) / determinant;
+  position->y_m = anchors[0].y_m + (dx2 * rhs3 - rhs2 * dx3) / determinant;
+  position->valid =
+      std::isfinite(position->x_m) && std::isfinite(position->y_m);
+  return ESP_OK;
 }

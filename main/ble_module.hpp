@@ -12,8 +12,10 @@ public:
   bool Create(const std::string &devName);
   void Destroy();
 
-  bool WriteData(const void *data, int len, bool notify = false,
-                 bool indicate = false);
+  bool WritePositionData(const void *data, int len, bool notify = false,
+                         bool indicate = false);
+  bool WriteAnchorsData(const void *data, int len, bool notify = false,
+                        bool indicate = false);
 
 public:
   // NimBLEServerCallbacks
@@ -47,13 +49,9 @@ private:
   NimBLEService *m_pDataService;
   NimBLEAdvertising *m_pAdvertising;
 
-  NimBLECharacteristic *m_pResponderXCmdCharacteristic;
-  NimBLECharacteristic *m_pResponderYCmdCharacteristic;
+  NimBLECharacteristic *m_pSetUwbRangerEnableCharacteristic;
+  NimBLECharacteristic *m_pAnchorConfigCharacteristic;
 
   NimBLECharacteristic *m_pRangerDataCharacteristic;
-
-public:
-  // 业务用属性，暂时先这样
-  float x_axis_distance;
-  float y_axis_distance;
+  NimBLECharacteristic *m_pAnchorDataCharacteristic;
 };
